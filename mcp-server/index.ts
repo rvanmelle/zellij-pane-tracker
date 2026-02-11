@@ -236,16 +236,15 @@ async function getTabNames(sessionName: string): Promise<string[]> {
 // Navigate to target pane by cycling through all tabs and panes
 // Returns true if found and focused on target, false otherwise
 async function navigateToTargetPane(
-  sessionName: string, 
-  targetPaneId: string, 
+  sessionName: string,
+  targetPaneId: string,
   maxPanesPerTab: number = 10
 ): Promise<boolean> {
-  const tabs = await getTabNames(sessionName);
-  if (tabs.length === 0) tabs.push("Tab #1"); // Fallback
-  
-  for (const tab of tabs) {
-    // Go to this tab
-    await $`zellij -s ${sessionName} action go-to-tab-name ${tab} 2>/dev/null`.quiet();
+  const tabCount = await getTabCount(sessionName);
+
+  for (let tabIdx = 1; tabIdx <= tabCount; tabIdx++) {
+    // Go to this tab by index (1-based) to avoid shell expansion of tab names like "~"
+    await $`zellij -s ${sessionName} action go-to-tab ${tabIdx} 2>/dev/null`.quiet();
     
     // Track first pane in this tab to detect wrap-around
     let firstPaneInTab: string | null = null;
@@ -334,14 +333,21 @@ async function findPaneInCurrentTab(
 // Navigate to a specific tab by name
 async function goToTab(sessionName: string, tabName: string): Promise<boolean> {
   try {
-    await $`zellij -s ${sessionName} action go-to-tab-name ${tabName} 2>/dev/null`.quiet();
+    // Look up tab index to avoid shell expansion of names like "~"
+    const tabs = await getTabNames(sessionName);
+    const idx = tabs.indexOf(tabName);
+    if (idx >= 0) {
+      await $`zellij -s ${sessionName} action go-to-tab ${idx + 1} 2>/dev/null`.quiet();
+    } else {
+      await $`zellij -s ${sessionName} action go-to-tab-name ${tabName} 2>/dev/null`.quiet();
+    }
     return true;
   } catch {
     return false;
   }
 }
 
-// Navigate to a specific tab by index (0-based)
+// Navigate to a specific tab by index (0-based input, converted to 1-based for zellij)
 async function goToTabByIndex(sessionName: string, tabIndex: number): Promise<string | null> {
   try {
     const tabs = await getTabNames(sessionName);
@@ -349,7 +355,7 @@ async function goToTabByIndex(sessionName: string, tabIndex: number): Promise<st
       return null;
     }
     const tabName = tabs[tabIndex];
-    await $`zellij -s ${sessionName} action go-to-tab-name ${tabName} 2>/dev/null`.quiet();
+    await $`zellij -s ${sessionName} action go-to-tab ${tabIndex + 1} 2>/dev/null`.quiet();
     return tabName;
   } catch {
     return null;
@@ -382,78 +388,71 @@ async function resolveAndNavigateToPane(
   tabName: string | null,
   metadata: PaneInfo | null,
   tabIndex: number | null = null
-): Promise<{ found: boolean; terminalNum: string | null; tabName: string | null }> {
-  
+): Promise<{ found: boolean; terminalNum: string | null; tabName: string | null; tabIndex: number | null }> {
+  const fail = { found: false, terminalNum: null, tabName: null, tabIndex: null };
+
   // If specific tab requested by index (e.g., "Tab 2 Pane 1")
   if (tabIndex !== null) {
     const resolvedTabName = await goToTabByIndex(sessionName, tabIndex);
-    if (!resolvedTabName) {
-      return { found: false, terminalNum: null, tabName: null };
-    }
-    
-    // Search within this specific tab
+    if (!resolvedTabName) return fail;
+
     const result = await findPaneInCurrentTab(sessionName, paneQuery, metadata);
     if (result) {
-      return { found: true, terminalNum: result.terminalId, tabName: resolvedTabName };
+      return { found: true, terminalNum: result.terminalId, tabName: resolvedTabName, tabIndex: tabIndex + 1 };
     }
-    return { found: false, terminalNum: null, tabName: null };
+    return fail;
   }
-  
+
   // If specific tab requested by name (e.g., "shell Pane 1")
   if (tabName) {
     const tabExists = await goToTab(sessionName, tabName);
-    if (!tabExists) {
-      return { found: false, terminalNum: null, tabName: null };
-    }
-    
-    // Search within this specific tab
+    if (!tabExists) return fail;
+
     const result = await findPaneInCurrentTab(sessionName, paneQuery, metadata);
     if (result) {
-      return { found: true, terminalNum: result.terminalId, tabName };
+      // Look up the tab index for safe return navigation
+      const tabs = await getTabNames(sessionName);
+      const idx = tabs.indexOf(tabName);
+      return { found: true, terminalNum: result.terminalId, tabName, tabIndex: idx >= 0 ? idx + 1 : null };
     }
-    return { found: false, terminalNum: null, tabName: null };
+    return fail;
   }
-  
+
   // No tab specified - search current tab FIRST, then fall back to all tabs
-  // This provides better UX: "Pane 2" will find the pane even if it's in another tab
-  // 
-  // IMPORTANT: findPaneInCurrentTab leaves focus on the found pane, so we're already there.
   const currentTabResult = await findPaneInCurrentTab(sessionName, paneQuery, metadata);
   if (currentTabResult) {
-    // Found in current tab! We're already focused on it.
-    return { found: true, terminalNum: currentTabResult.terminalId, tabName: null };
+    return { found: true, terminalNum: currentTabResult.terminalId, tabName: null, tabIndex: null };
   }
-  
+
   // NOT FOUND in current tab - fall back to searching ALL tabs
-  // This ensures we can find panes even when user doesn't specify the tab
   console.error(`[DEBUG] Pane '${paneQuery}' not found in current tab, searching all tabs...`);
-  
-  // Try to resolve from metadata first (faster than cycling)
+
   if (metadata) {
     const terminalNum = resolvePaneId(paneQuery, metadata);
     if (terminalNum) {
       const targetPaneId = `terminal_${terminalNum}`;
-      // Navigate to the pane (will search all tabs)
       const navResult = await navigateToTargetPaneWithTabTracking(sessionName, targetPaneId);
       if (navResult.found) {
-        console.error(`[DEBUG] Found pane in tab: ${navResult.tabName}`);
-        return { found: true, terminalNum, tabName: navResult.tabName };
+        console.error(`[DEBUG] Found pane in tab: ${navResult.tabName} (index: ${navResult.tabIndex})`);
+        return { found: true, terminalNum, tabName: navResult.tabName, tabIndex: navResult.tabIndex };
       }
     }
   }
-  
-  // Last resort: return failure
-  return { found: false, terminalNum: null, tabName: null };
+
+  return fail;
 }
 
 // Return to origin pane efficiently - go directly to origin tab first
 async function returnToOrigin(
   sessionName: string,
   originPaneId: string,
-  originTabName: string | null
+  originTabName: string | null,
+  originTabIndex: number | null = null
 ): Promise<void> {
-  // If we know the origin tab, jump directly to it first
-  if (originTabName) {
+  // If we know the origin tab, jump directly to it first (prefer index over name to avoid shell expansion)
+  if (originTabIndex !== null) {
+    await $`zellij -s ${sessionName} action go-to-tab ${originTabIndex} 2>/dev/null`.quiet();
+  } else if (originTabName) {
     await $`zellij -s ${sessionName} action go-to-tab-name ${originTabName} 2>/dev/null`.quiet();
   }
   
@@ -492,12 +491,14 @@ async function navigateToTargetPaneWithTabTracking(
   sessionName: string,
   targetPaneId: string,
   maxPanesPerTab: number = 10
-): Promise<{ found: boolean; tabName: string | null }> {
+): Promise<{ found: boolean; tabName: string | null; tabIndex: number | null }> {
   const tabs = await getTabNames(sessionName);
-  if (tabs.length === 0) tabs.push("Tab #1");
-  
-  for (const tab of tabs) {
-    await $`zellij -s ${sessionName} action go-to-tab-name ${tab} 2>/dev/null`.quiet();
+  const tabCount = tabs.length || 1;
+
+  for (let tabIdx = 1; tabIdx <= tabCount; tabIdx++) {
+    // Use tab index to avoid shell expansion of tab names like "~"
+    await $`zellij -s ${sessionName} action go-to-tab ${tabIdx} 2>/dev/null`.quiet();
+    const tab = tabs[tabIdx - 1] || null;
     
     let firstPaneInTab: string | null = null;
     
@@ -511,14 +512,14 @@ async function navigateToTargetPaneWithTabTracking(
       }
       
       if (currentPane === targetPaneId) {
-        return { found: true, tabName: tab };
+        return { found: true, tabName: tab, tabIndex: tabIdx };
       }
-      
+
       await $`zellij -s ${sessionName} action focus-next-pane`.quiet();
     }
   }
-  
-  return { found: false, tabName: null };
+
+  return { found: false, tabName: null, tabIndex: null };
 }
 
 // Dump a specific pane by navigating to it, dumping, then returning to origin
@@ -537,26 +538,21 @@ async function dumpPaneSimple(
   
   // Remember where we started - both pane AND tab
   const originPaneId = await getCurrentPaneId(sessionName);
-  const tabs = await getTabNames(sessionName);
-  
-  // Find which tab the origin pane is on by checking current position
-  // We do this BEFORE navigating away
+
   let originTabName: string | null = null;
-  if (tabs.length > 0) {
-    // We're currently on the origin pane, so current tab contains it
-    // Use navigateToTargetPaneWithTabTracking to find it (it will find immediately since we're there)
-    const originSearch = await navigateToTargetPaneWithTabTracking(sessionName, originPaneId || '', 1);
+  let originTabIndex: number | null = null;
+  if (originPaneId) {
+    const originSearch = await navigateToTargetPaneWithTabTracking(sessionName, originPaneId, 1);
     originTabName = originSearch.tabName;
+    originTabIndex = originSearch.tabIndex;
   }
-  
-  // Build dump command - use --full flag only when explicitly requested
-  const dumpCmd = full 
-    ? $`zellij -s ${sessionName} action dump-screen --full ${dumpFile}`
-    : $`zellij -s ${sessionName} action dump-screen ${dumpFile}`;
-  
+
   // Quick check: are we already on the target pane?
   if (originPaneId === targetPaneId) {
-    await dumpCmd.quiet();
+    await (full
+      ? $`zellij -s ${sessionName} action dump-screen --full ${dumpFile}`
+      : $`zellij -s ${sessionName} action dump-screen ${dumpFile}`
+    ).quiet();
     try {
       const content = await Bun.file(dumpFile).text();
       return full ? content : limitToLastNLines(content, lines);
@@ -564,36 +560,32 @@ async function dumpPaneSimple(
       return null;
     }
   }
-  
+
   // Navigate to target pane (full search through all tabs)
   const { found } = await navigateToTargetPaneWithTabTracking(sessionName, targetPaneId);
-  
+
   if (!found) {
-    // Return to origin before failing (optimized return)
     if (originPaneId) {
-      await returnToOrigin(sessionName, originPaneId, originTabName);
+      await returnToOrigin(sessionName, originPaneId, originTabName, originTabIndex);
     }
     return null;
   }
-  
-  // Dump the target pane
-  await (full 
+
+  await (full
     ? $`zellij -s ${sessionName} action dump-screen --full ${dumpFile}`
     : $`zellij -s ${sessionName} action dump-screen ${dumpFile}`
   ).quiet();
-  
-  // Read the dump
+
   let content: string | null = null;
   try {
     const rawContent = await Bun.file(dumpFile).text();
     content = full ? rawContent : limitToLastNLines(rawContent, lines);
   } catch {}
-  
-  // Return to origin pane (OPTIMIZED - direct tab jump + local pane cycle)
+
   if (originPaneId && originPaneId !== targetPaneId) {
-    await returnToOrigin(sessionName, originPaneId, originTabName);
+    await returnToOrigin(sessionName, originPaneId, originTabName, originTabIndex);
   }
-  
+
   return content;
 }
 
@@ -655,21 +647,22 @@ By default, returns last ${DEFAULT_DUMP_LINES} lines for faster responses. Use '
       // Remember origin for return
       const originPaneId = await getCurrentPaneId(sessionName);
       let originTabName: string | null = null;
+      let originTabIndex: number | null = null;
       if (originPaneId) {
         const originSearch = await navigateToTargetPaneWithTabTracking(sessionName, originPaneId, 1);
         originTabName = originSearch.tabName;
+        originTabIndex = originSearch.tabIndex;
       }
-      
+
       // Resolve and navigate to target pane
       const resolution = await resolveAndNavigateToPane(sessionName, paneQuery, requestedTab, metadata, tabIndex);
-      
+
       if (!resolution.found || !resolution.terminalNum) {
-        // Return to origin before failing
         if (originPaneId) {
-          await returnToOrigin(sessionName, originPaneId, originTabName);
+          await returnToOrigin(sessionName, originPaneId, originTabName, originTabIndex);
         }
-        
-        const availablePanes = metadata 
+
+        const availablePanes = metadata
           ? Object.entries(metadata.panes)
               .filter(([id]) => id.startsWith('terminal_'))
               .map(([id, name]) => `  ${id}: ${name}`)
@@ -682,14 +675,12 @@ By default, returns last ${DEFAULT_DUMP_LINES} lines for faster responses. Use '
 
       const terminalNum = resolution.terminalNum;
       const dumpFile = `/tmp/zjmcp-dump-${terminalNum}.txt`;
-      
-      // Dump the pane (we're already focused on it)
-      await (full 
+
+      await (full
         ? $`zellij -s ${sessionName} action dump-screen --full ${dumpFile}`
         : $`zellij -s ${sessionName} action dump-screen ${dumpFile}`
       ).quiet();
-      
-      // Read the dump
+
       let content: string | null = null;
       try {
         const rawContent = await Bun.file(dumpFile).text();
@@ -698,10 +689,9 @@ By default, returns last ${DEFAULT_DUMP_LINES} lines for faster responses. Use '
       } catch {
         content = null;
       }
-      
-      // Return to origin
+
       if (originPaneId) {
-        await returnToOrigin(sessionName, originPaneId, originTabName);
+        await returnToOrigin(sessionName, originPaneId, originTabName, originTabIndex);
       }
       
       if (!content) {
@@ -749,44 +739,42 @@ Note: Includes 200ms delay after command execution to ensure it completes before
       // Remember where we started
       const originPaneId = await getCurrentPaneId(sessionName);
       let originTabName: string | null = null;
+      let originTabIndex: number | null = null;
       if (originPaneId) {
         const originSearch = await navigateToTargetPaneWithTabTracking(sessionName, originPaneId, 1);
         originTabName = originSearch.tabName;
+        originTabIndex = originSearch.tabIndex;
       }
-      
+
       // Resolve and navigate to target pane
       const resolution = await resolveAndNavigateToPane(sessionName, paneQuery, requestedTab, metadata, tabIndex);
-      
+
       if (!resolution.found || !resolution.terminalNum) {
-        // Return to origin before failing
         if (originPaneId) {
-          await returnToOrigin(sessionName, originPaneId, originTabName);
+          await returnToOrigin(sessionName, originPaneId, originTabName, originTabIndex);
         }
         return { content: [{ type: "text", text: `Could not resolve pane '${pane_id}'` }] };
       }
-      
+
       const targetPaneId = `terminal_${resolution.terminalNum}`;
-      
+
       // Write the command using byte codes to avoid write-chars duplication bug
-      // Convert string to ASCII byte codes
+      // Pass array directly so Bun's shell spreads each byte as a separate argument
       const bytes = [...command].map(c => c.charCodeAt(0));
       console.error(`[DEBUG] Writing command to ${targetPaneId}: ${command}`);
-      await $`zellij -s ${sessionName} action write ${bytes.join(' ')}`.quiet();
+      await $`zellij -s ${sessionName} action write ${bytes}`.quiet();
       await $`zellij -s ${sessionName} action write 10`.quiet(); // Enter
-      
-      // Wait for command to execute (200ms should be enough for simple commands)
+
       await new Promise(resolve => setTimeout(resolve, 200));
-      
-      // Return to origin (OPTIMIZED - direct tab jump + local pane cycle)
+
+      // Return to origin (using tab index for reliable navigation)
       if (originPaneId && originPaneId !== targetPaneId) {
-        console.error(`[DEBUG] Returning to origin pane: ${originPaneId} in tab: ${originTabName || 'unknown'}`);
-        await returnToOrigin(sessionName, originPaneId, originTabName);
-        
-        // Verify we actually returned to origin
+        console.error(`[DEBUG] Returning to origin pane: ${originPaneId} in tab: ${originTabName || 'unknown'} (index: ${originTabIndex})`);
+        await returnToOrigin(sessionName, originPaneId, originTabName, originTabIndex);
+
         const currentPaneAfterReturn = await getCurrentPaneId(sessionName);
         if (currentPaneAfterReturn !== originPaneId) {
           console.error(`[DEBUG] Return verification FAILED. Expected: ${originPaneId}, Got: ${currentPaneAfterReturn}`);
-          // Fallback: try full navigation
           const fallbackResult = await navigateToTargetPane(sessionName, originPaneId);
           if (!fallbackResult) {
             console.error(`[DEBUG] Fallback navigation also failed!`);
